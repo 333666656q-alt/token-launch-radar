@@ -1,10 +1,11 @@
 // Launch Radar: a token-radar-01 entry (Node 22, standard library only).
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
-// pre-token protocol with the calibrated model in lib/model.ts, writes the ranked board to
-// /output/board.json, writes the dashboard's data to /output/data.js, copies this repository's
-// dashboard/ and screenshots/ to /output, and writes /output/dossier.json last with the vendored
-// make.fun library, so the dossier describes exactly the files the run produced.
+// pre-token protocol with the fitted value and odds models in lib/model.ts (each tested held-out in
+// the same run), writes the ranked board to /output/board.json, writes the dashboard's data to
+// /output/data.js, copies this repository's dashboard/ and screenshots/ to /output, and writes
+// /output/dossier.json last with the vendored make.fun library, so the dossier describes exactly the
+// files the run produced.
 //
 // The dashboard is a static page with no framework and no network: dashboard/index.html, app.css and
 // app.js render window.RADAR from data.js, the same rows board.json carries, so page and board agree.
@@ -92,6 +93,7 @@ if (dossier.length > DOSSIER_MAX_BYTES) {
 writeFileSync(join(out, 'dossier.json'), dossier);
 
 process.stdout.write(
-  `launch radar: ${snapshot.protocols.length} protocols scanned, ${snapshot.watchlist.length} on the watchlist, ${board.length} pre-token rows ranked (${radar.early_size} early finds, ${radar.live_size} live-token protocols set aside as comps)\n` +
+  `launch radar: ${snapshot.protocols.length} protocols accounted for, ${snapshot.watchlist.length} on the watchlist, ${board.length} pre-token rows ranked by expected value (${radar.early_size} early finds, ${radar.accounting.live} live, ${radar.accounting.excluded_products} excluded products)\n` +
+    `launch radar: value model held-out median ratio ${radar.value_validation.median_ratio}x, odds held-out AUC ${radar.odds_model.auc} Brier ${radar.odds_model.brier}\n` +
     `launch radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${pageFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')} (${dossier.length} bytes)\n`,
 );
