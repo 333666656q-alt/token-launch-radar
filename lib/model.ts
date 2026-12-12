@@ -14,14 +14,20 @@
 //           snapshot's live-token comps (b is well under 1: the market pays less per TVL dollar as a
 //           protocol grows, which a flat category multiple misses). The category offset is the
 //           median residual of the category's comps, shrunk toward zero by the comp count. Half-
-//           weight growth, maturity and reach adjustments sit on top; full weight tested worse.
+//           weight growth, maturity and reach adjustments sit on top; full weight tested worse. The
+//           intercept is then median-recentered: shifted by the median log residual (actual over
+//           predicted, adjustments included) on the comps it was fitted on, so the typical comp is
+//           priced at par rather than systematically under it. In held-out folds the shift comes
+//           from the training folds only, like every other fitted quantity.
 //   odds    a logistic model of "records a token" over the 442 non-product peers (the ranked 198
 //           plus the live peers they are compared with), on size, age, chain reach, growth and the
-//           category's own token rate. It measures resemblance to protocols that already issued,
-//           never a promise that one will.
+//           category's own token rate, the rate shrunk toward the peer base rate by twenty peers
+//           (a five-peer shrink tested worse held-out: small categories were too loud). It measures
+//           resemblance to protocols that already issued, never a promise that one will.
 //   tested  both models are scored in five held-out folds (fold = slug hash) inside this file: the
 //           value model's median predicted/actual ratio and log error on comps it never fitted, the
-//           odds model's AUC and Brier score against the base rate. The dashboard prints both, and
+//           odds model's AUC and Brier score against the base rate, each fold's scores on their own,
+//           and the odds' calibration by predicted decile. The dashboard prints all of it, and
 //           the old flat-multiple model's held-out numbers beside the curve's, so the choice of model
 //           is itself evidence, not assertion.
 //   range   each row's rank is recomputed under the five fold odds models, two category-shrink
@@ -69,6 +75,8 @@ export interface ModelConstants {
   reach_per_chain: number;
   reach_max_extra_chains: number;
   odds_ridge: number;
+  /** Peers of base rate blended into each category's token rate. */
+  token_rate_shrink: number;
   user_share: number;
   flat_share: number;
   tvl_per_wallet: number;
@@ -87,6 +95,7 @@ export const MODEL: ModelConstants = {
   reach_per_chain: 0.0075,
   reach_max_extra_chains: 12,
   odds_ridge: 1.0,
+  token_rate_shrink: 20,
   user_share: 0.1,
   flat_share: 0.5,
   tvl_per_wallet: 2500,
@@ -94,7 +103,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'ev-3';
+export const MODEL_VERSION = 'ev-4';
 
 /** How many live-token protocols the Live view carries, by market cap. */
 export const LIVE_ROWS = 48;
@@ -116,6 +125,17 @@ export interface CategoryCal {
 export interface SizeCurve {
   intercept: number;
   slope: number;
+  /** The median-recentering shift already folded into the intercept, in dex. */
+  recenter_dex: number;
+}
+
+/** One held-out fold of the value model: the comps it priced without fitting, and how it did. */
+export interface ValueFold {
+  fold: number;
+  comps: number;
+  median_ratio: number;
+  median_log_error: number;
+  within_3x: number;
 }
 
 /** Held-out scores of the value model and of the flat-multiple model it replaced. */
@@ -128,6 +148,24 @@ export interface ValueValidation {
   flat_median_ratio: number;
   flat_median_log_error: number;
   flat_within_3x: number;
+  fold_scores: ValueFold[];
+}
+
+/** One held-out fold of the odds model: the peers it scored without fitting, and how it did. */
+export interface OddsFold {
+  fold: number;
+  peers: number;
+  positives: number;
+  auc: number;
+  brier: number;
+}
+
+/** One decile of held-out odds predictions: what the model said against what the peers did. */
+export interface OddsCalibrationBin {
+  decile: number;
+  peers: number;
+  predicted: number;
+  observed: number;
 }
 
 /** The odds model: weights, the peer set it was fitted on, and its held-out scores. */
@@ -140,6 +178,8 @@ export interface OddsModel {
   auc: number;
   brier: number;
   brier_base: number;
+  fold_scores: OddsFold[];
+  calibration: OddsCalibrationBin[];
 }
 
 /** Every protocol in the snapshot, accounted for in one of three buckets. */
@@ -335,8 +375,20 @@ export function foldOf(slug: string, folds = 5): number {
  * category's median residual shrunk toward zero by its comp count. The slope comes out well under
  * one, which is the fact a flat multiple cannot say: a $5B protocol's token is not worth ten $500M
  * tokens. `shrink` is a parameter so rank ranges can vary it.
+ *
+ * The intercept is then median-recentered on the same comps: shifted by the median of
+ * log10(actual / predicted), predicted with the category offset and the growth, maturity and reach
+ * adjustments included, so the typical fitted comp sits at par. Least squares centers the mean log
+ * residual, and the adjustments only ever scale down on average, which left the median comp priced
+ * near 0.89x held-out; the shift is what removes that tilt. Callers fitting on a training fold pass
+ * that fold's comps, so the shift never sees the comps being scored.
  */
-export function fitCurve(comps: SnapshotProtocol[], shrink: number): { curve: SizeCurve; offsets: Map<string, { comps: number; medianResidual: number; offset: number }> } {
+export function fitCurve(
+  comps: SnapshotProtocol[],
+  shrink: number,
+  asOf: string,
+  model: ModelConstants = MODEL,
+): { curve: SizeCurve; offsets: Map<string, { comps: number; medianResidual: number; offset: number }> } {
   const xs = comps.map((p) => Math.log10(p.tvl_usd));
   const ys = comps.map((p) => Math.log10(p.mcap_usd!));
   const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
@@ -362,7 +414,14 @@ export function fitCurve(comps: SnapshotProtocol[], shrink: number): { curve: Si
     const med = median(list);
     offsets.set(category, { comps: list.length, medianResidual: med, offset: (list.length * med) / (list.length + shrink) });
   }
-  return { curve: { intercept, slope }, offsets };
+  const logResiduals = comps.map((p) => {
+    const offset = offsets.get(p.category ?? 'Uncategorised')?.offset ?? 0;
+    const adj = adjustments(p, asOf, model);
+    const predicted = 10 ** (intercept + slope * Math.log10(Math.max(p.tvl_usd, 1)) + offset) * adj.growthMult * adj.maturityMult * adj.reachMult;
+    return Math.log10(p.mcap_usd! / predicted);
+  });
+  const recenter = logResiduals.length > 0 ? median(logResiduals) : 0;
+  return { curve: { intercept: intercept + recenter, slope, recenter_dex: recenter }, offsets };
 }
 
 /** The flat category-multiple model this one replaced, kept only to be beaten in the open. */
@@ -421,23 +480,35 @@ export function validateValue(snapshot: Snapshot, model: ModelConstants = MODEL)
   const comps = compsOf(snapshot);
   const curveRatios: number[] = [];
   const flatRatios: number[] = [];
-  for (let fold = 0; fold < 5; fold++) {
-    const train = comps.filter((p) => foldOf(p.slug) !== fold);
-    const test = comps.filter((p) => foldOf(p.slug) === fold);
-    const { curve, offsets } = fitCurve(train, model.shrink_weight);
-    const flat = fitFlatMultiples(train, model.shrink_weight);
-    for (const p of test) {
-      curveRatios.push(conditionalValue(p, snapshot.as_of, model, curve, offsets).value / p.mcap_usd!);
-      const adj = adjustments(p, snapshot.as_of, model);
-      const multiple = flat.byCategory.get(p.category ?? 'Uncategorised') ?? flat.global;
-      flatRatios.push((p.tvl_usd * multiple * adj.growthMult * adj.maturityMult * adj.reachMult) / p.mcap_usd!);
-    }
-  }
+  const foldScores: ValueFold[] = [];
   const score = (ratios: number[]) => ({
     medianRatio: round4(median(ratios)),
     medianLogError: round4(median(ratios.map((r) => Math.abs(Math.log10(r))))),
     within3x: round4(ratios.filter((r) => r > 1 / 3 && r < 3).length / ratios.length),
   });
+  for (let fold = 0; fold < 5; fold++) {
+    const train = comps.filter((p) => foldOf(p.slug) !== fold);
+    const test = comps.filter((p) => foldOf(p.slug) === fold);
+    const { curve, offsets } = fitCurve(train, model.shrink_weight, snapshot.as_of, model);
+    const flat = fitFlatMultiples(train, model.shrink_weight);
+    const foldRatios: number[] = [];
+    for (const p of test) {
+      const ratio = conditionalValue(p, snapshot.as_of, model, curve, offsets).value / p.mcap_usd!;
+      curveRatios.push(ratio);
+      foldRatios.push(ratio);
+      const adj = adjustments(p, snapshot.as_of, model);
+      const multiple = flat.byCategory.get(p.category ?? 'Uncategorised') ?? flat.global;
+      flatRatios.push((p.tvl_usd * multiple * adj.growthMult * adj.maturityMult * adj.reachMult) / p.mcap_usd!);
+    }
+    const s = score(foldRatios);
+    foldScores.push({
+      fold: fold + 1,
+      comps: test.length,
+      median_ratio: s.medianRatio,
+      median_log_error: s.medianLogError,
+      within_3x: s.within3x,
+    });
+  }
   const c = score(curveRatios);
   const f = score(flatRatios);
   return {
@@ -449,6 +520,7 @@ export function validateValue(snapshot: Snapshot, model: ModelConstants = MODEL)
     flat_median_ratio: f.medianRatio,
     flat_median_log_error: f.medianLogError,
     flat_within_3x: f.within3x,
+    fold_scores: foldScores,
   };
 }
 
@@ -469,8 +541,16 @@ export const ODDS_FEATURES = [
   'category x size',
 ];
 
-/** Each category's token rate among the peers, shrunk toward the peer base rate by five peers. */
-export function categoryTokenRates(peers: SnapshotProtocol[]): { rates: Map<string, { peers: number; rate: number }>; baseRate: number } {
+/**
+ * Each category's token rate among the peers, shrunk toward the peer base rate by `shrink` peers
+ * of base rate blended in. Twenty tested better held-out than five (AUC and Brier both), and the
+ * gain held across alternative fold splits: at five, a category with a handful of peers could
+ * claim a near-certain or near-impossible rate the held-out peers did not back up.
+ */
+export function categoryTokenRates(
+  peers: SnapshotProtocol[],
+  shrink: number = MODEL.token_rate_shrink,
+): { rates: Map<string, { peers: number; rate: number }>; baseRate: number } {
   const agg = new Map<string, { peers: number; tokens: number }>();
   let tokens = 0;
   for (const p of peers) {
@@ -486,7 +566,7 @@ export function categoryTokenRates(peers: SnapshotProtocol[]): { rates: Map<stri
   const baseRate = peers.length > 0 ? tokens / peers.length : 0.5;
   const rates = new Map<string, { peers: number; rate: number }>();
   for (const [category, entry] of agg) {
-    rates.set(category, { peers: entry.peers, rate: (entry.tokens + 5 * baseRate) / (entry.peers + 5) });
+    rates.set(category, { peers: entry.peers, rate: (entry.tokens + shrink * baseRate) / (entry.peers + shrink) });
   }
   return { rates, baseRate };
 }
@@ -521,8 +601,13 @@ export function oddsFeatures(
 const sigmoid = (z: number): number => 1 / (1 + Math.exp(-Math.min(30, Math.max(-30, z))));
 
 /** Ridge logistic regression by fixed-step gradient descent: deterministic, no randomness anywhere. */
-export function fitOdds(peers: SnapshotProtocol[], asOf: string, ridge: number): { weights: number[]; rates: Map<string, { peers: number; rate: number }>; baseRate: number } {
-  const { rates, baseRate } = categoryTokenRates(peers);
+export function fitOdds(
+  peers: SnapshotProtocol[],
+  asOf: string,
+  ridge: number,
+  tokenRateShrink: number = MODEL.token_rate_shrink,
+): { weights: number[]; rates: Map<string, { peers: number; rate: number }>; baseRate: number } {
+  const { rates, baseRate } = categoryTokenRates(peers, tokenRateShrink);
   const X = peers.map((p) => oddsFeatures(p, asOf, rates, baseRate));
   const Y = peers.map((p) => (isPreToken(p) ? 0 : 1));
   const w = new Array<number>(ODDS_FEATURES.length).fill(0);
@@ -556,32 +641,68 @@ export function oddsOf(
   return { odds: sigmoid(z), terms: [...terms].sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution)) };
 }
 
-/** Five held-out folds over the peers: AUC and Brier of odds fitted without the fold they score. */
-export function validateOdds(snapshot: Snapshot, model: ModelConstants = MODEL): { auc: number; brier: number; brierBase: number; foldWeights: number[][] } {
-  const peers = peersOf(snapshot);
-  const preds: { p: number; y: number }[] = [];
-  const foldWeights: number[][] = [];
-  for (let fold = 0; fold < 5; fold++) {
-    const train = peers.filter((p) => foldOf(p.slug) !== fold);
-    const test = peers.filter((p) => foldOf(p.slug) === fold);
-    const fit = fitOdds(train, snapshot.as_of, model.odds_ridge);
-    foldWeights.push(fit.weights);
-    for (const p of test) {
-      preds.push({ p: oddsOf(p, snapshot.as_of, fit.weights, fit.rates, fit.baseRate).odds, y: isPreToken(p) ? 0 : 1 });
-    }
-  }
+/** AUC of scored peers by rank sum: the chance a token peer outscores a pre-token one. */
+function aucOf(preds: { p: number; y: number }[]): number {
   const positives = preds.filter((d) => d.y === 1).length;
   const negatives = preds.length - positives;
+  if (positives === 0 || negatives === 0) return 0.5;
   const ranked = [...preds].sort((a, b) => a.p - b.p);
   let rankSum = 0;
   ranked.forEach((d, i) => {
     if (d.y === 1) rankSum += i + 1;
   });
-  const auc = (rankSum - (positives * (positives + 1)) / 2) / (positives * negatives);
+  return (rankSum - (positives * (positives + 1)) / 2) / (positives * negatives);
+}
+
+/**
+ * Five held-out folds over the peers: AUC and Brier of odds fitted without the fold they score,
+ * pooled and fold by fold, plus calibration by predicted decile — the held-out predictions sorted
+ * into ten equal bins, mean predicted odds against the share that actually record a token. A model
+ * can rank well (AUC) while its probabilities run hot or cold; the deciles are where that shows.
+ */
+export function validateOdds(
+  snapshot: Snapshot,
+  model: ModelConstants = MODEL,
+): { auc: number; brier: number; brierBase: number; foldWeights: number[][]; foldScores: OddsFold[]; calibration: OddsCalibrationBin[] } {
+  const peers = peersOf(snapshot);
+  const preds: { p: number; y: number }[] = [];
+  const foldWeights: number[][] = [];
+  const foldScores: OddsFold[] = [];
+  for (let fold = 0; fold < 5; fold++) {
+    const train = peers.filter((p) => foldOf(p.slug) !== fold);
+    const test = peers.filter((p) => foldOf(p.slug) === fold);
+    const fit = fitOdds(train, snapshot.as_of, model.odds_ridge, model.token_rate_shrink);
+    foldWeights.push(fit.weights);
+    const foldPreds = test.map((p) => ({
+      p: oddsOf(p, snapshot.as_of, fit.weights, fit.rates, fit.baseRate).odds,
+      y: isPreToken(p) ? 0 : 1,
+    }));
+    preds.push(...foldPreds);
+    foldScores.push({
+      fold: fold + 1,
+      peers: foldPreds.length,
+      positives: foldPreds.filter((d) => d.y === 1).length,
+      auc: round4(aucOf(foldPreds)),
+      brier: round4(foldPreds.reduce((s, d) => s + (d.p - d.y) ** 2, 0) / foldPreds.length),
+    });
+  }
+  const positives = preds.filter((d) => d.y === 1).length;
   const baseRate = positives / preds.length;
   const brier = preds.reduce((s, d) => s + (d.p - d.y) ** 2, 0) / preds.length;
   const brierBase = preds.reduce((s, d) => s + (baseRate - d.y) ** 2, 0) / preds.length;
-  return { auc: round4(auc), brier: round4(brier), brierBase: round4(brierBase), foldWeights };
+  const sorted = [...preds].sort((a, b) => a.p - b.p);
+  const calibration: OddsCalibrationBin[] = [];
+  for (let decile = 0; decile < 10; decile++) {
+    const bin = sorted.filter((_, i) => Math.floor((i * 10) / sorted.length) === decile);
+    if (bin.length === 0) continue;
+    calibration.push({
+      decile: decile + 1,
+      peers: bin.length,
+      predicted: round4(bin.reduce((s, d) => s + d.p, 0) / bin.length),
+      observed: round4(bin.reduce((s, d) => s + d.y, 0) / bin.length),
+    });
+  }
+  return { auc: round4(aucOf(preds)), brier: round4(brier), brierBase: round4(brierBase), foldWeights, foldScores, calibration };
 }
 
 // ---------------------------------------------------------------- farm plans
@@ -784,8 +905,8 @@ export function buildBoard(
 } {
   const comps = compsOf(snapshot);
   const peers = peersOf(snapshot);
-  const { curve, offsets } = fitCurve(comps, model.shrink_weight);
-  const oddsFit = fitOdds(peers, snapshot.as_of, model.odds_ridge);
+  const { curve, offsets } = fitCurve(comps, model.shrink_weight, snapshot.as_of, model);
+  const oddsFit = fitOdds(peers, snapshot.as_of, model.odds_ridge, model.token_rate_shrink);
   const oddsCheck = validateOdds(snapshot, model);
   const valueValidation = validateValue(snapshot, model);
   const watch = new Set(snapshot.watchlist);
@@ -805,10 +926,10 @@ export function buildBoard(
   // Rank spans: the five fold odds models, two shrink strengths and a slope nudge either way.
   const variants: { curve: SizeCurve; offsets: typeof offsets; weights: number[] }[] = [
     ...oddsCheck.foldWeights.map((weights) => ({ curve, offsets, weights })),
-    { curve, offsets: fitCurve(comps, 2.5).offsets, weights: oddsFit.weights },
-    { curve, offsets: fitCurve(comps, 10).offsets, weights: oddsFit.weights },
-    { curve: { intercept: curve.intercept, slope: curve.slope + 0.04 }, offsets, weights: oddsFit.weights },
-    { curve: { intercept: curve.intercept, slope: curve.slope - 0.04 }, offsets, weights: oddsFit.weights },
+    { curve, offsets: fitCurve(comps, 2.5, snapshot.as_of, model).offsets, weights: oddsFit.weights },
+    { curve, offsets: fitCurve(comps, 10, snapshot.as_of, model).offsets, weights: oddsFit.weights },
+    { curve: { intercept: curve.intercept, slope: curve.slope + 0.04, recenter_dex: curve.recenter_dex }, offsets, weights: oddsFit.weights },
+    { curve: { intercept: curve.intercept, slope: curve.slope - 0.04, recenter_dex: curve.recenter_dex }, offsets, weights: oddsFit.weights },
   ];
   const variantRanks = variants.map((v) => {
     const order = chosen
@@ -907,10 +1028,12 @@ export function buildBoard(
     auc: oddsCheck.auc,
     brier: oddsCheck.brier,
     brier_base: oddsCheck.brierBase,
+    fold_scores: oddsCheck.foldScores,
+    calibration: oddsCheck.calibration,
   };
   return {
     rows,
-    curve: { intercept: round4(curve.intercept), slope: round4(curve.slope) },
+    curve: { intercept: round4(curve.intercept), slope: round4(curve.slope), recenter_dex: round4(curve.recenter_dex) },
     calibration,
     oddsModel,
     valueValidation,

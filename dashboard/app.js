@@ -363,6 +363,26 @@
     var V = DATA.value_validation;
     var O = DATA.odds_model;
     var A = DATA.accounting;
+    var foldRows = (V.fold_scores || []).map(function (f, i) {
+      var o = (O.fold_scores || [])[i] || {};
+      return el('tr', null,
+        el('td', { class: 'num', text: String(f.fold) }),
+        el('td', { class: 'num', text: String(f.comps) }),
+        el('td', { class: 'num', text: f.median_ratio.toFixed(2) + 'x' }),
+        el('td', { class: 'num', text: f.median_log_error.toFixed(2) }),
+        el('td', { class: 'num', text: o.peers === undefined ? 'n/a' : String(o.peers) }),
+        el('td', { class: 'num', text: o.auc === undefined ? 'n/a' : o.auc.toFixed(3) }),
+        el('td', { class: 'num', text: o.brier === undefined ? 'n/a' : o.brier.toFixed(3) })
+      );
+    });
+    var decileRows = (O.calibration || []).map(function (b) {
+      return el('tr', null,
+        el('td', { class: 'num', text: String(b.decile) }),
+        el('td', { class: 'num', text: String(b.peers) }),
+        el('td', { class: 'num', text: fmtOdds(b.predicted) }),
+        el('td', { class: 'num', text: fmtOdds(b.observed) })
+      );
+    });
     var calRows = DATA.calibration.slice(0, 16).map(function (c) {
       return el('tr', null,
         el('td', { text: c.category }),
@@ -388,12 +408,13 @@
             el('li', null, el('b', { text: 'The curve. ' }), 'Least squares of log market cap on log TVL over the ' + V.comps + ' live comps. The slope is ' + DATA.curve.slope.toFixed(2) + ', well under 1: the market pays less per TVL dollar as a protocol grows, which a flat category multiple cannot say.'),
             el('li', null, el('b', { text: 'Category offsets. ' }), 'Each category\u2019s median residual on the curve, shrunk toward zero by its comp count, so two wild comps cannot set a price.'),
             el('li', null, el('b', { text: 'Adjustments at half weight. ' }), 'Seven-day growth, years run with no token, and chain reach. Full weight tested worse held-out, so the model keeps half.'),
+            el('li', null, el('b', { text: 'Median-recentered. ' }), 'The intercept is shifted by the median log residual on the fitted comps (' + (DATA.curve.recenter_dex >= 0 ? '+' : '') + DATA.curve.recenter_dex.toFixed(3) + ' dex here), adjustments included, so the typical comp prices at par instead of systematically under it. Each held-out fold\u2019s shift comes from its training folds only.'),
             el('li', null, el('b', { text: 'Held-out test. ' }), 'Pricing comps the fold never fitted: median predicted/actual ' + V.median_ratio.toFixed(2) + 'x, median log error ' + V.median_log_error.toFixed(2) + ', ' + Math.round(V.within_3x * 100) + '% within 3x. The flat multiple it replaced: ' + V.flat_median_ratio.toFixed(2) + 'x, ' + V.flat_median_log_error.toFixed(2) + ', ' + Math.round(V.flat_within_3x * 100) + '%.'),
             el('li', null, el('b', { text: 'Worked example. ' }), top.name + ': value if launched ' + fmtUsd(top.conditional_value_usd) + ' x odds ' + fmtOdds(top.odds) + ' = expected ' + fmtUsd(top.implied_value_usd) + '.')
           ),
           el('h3', { text: 'Odds: resemblance to protocols that issued' }),
           el('ul', null,
-            el('li', null, el('b', { text: 'The peers. ' }), O.peers + ' non-product protocols, ' + O.positives + ' recording a token. A logistic model on size, age, chain reach, growth and the category\u2019s own token rate; no name is a feature.'),
+            el('li', null, el('b', { text: 'The peers. ' }), O.peers + ' non-product protocols, ' + O.positives + ' recording a token. A logistic model on size, age, chain reach, growth and the category\u2019s own token rate, the rate shrunk toward the base rate by ' + M.token_rate_shrink + ' peers so a small category cannot claim a near-certain rate; no name is a feature.'),
             el('li', null, el('b', { text: 'Held-out test. ' }), 'AUC ' + O.auc.toFixed(3) + ', Brier ' + O.brier.toFixed(3) + ' against a base-rate Brier of ' + O.brier_base.toFixed(3) + '. The odds say how much a protocol looks like ones that already issued; they never say one will.'),
             el('li', null, el('b', { text: 'Rank ranges. ' }), 'Every rank is recomputed under the five fold odds models, two shrink strengths and a slope nudge: the span under the rank is the honest width of the claim.')
           )
@@ -412,6 +433,32 @@
           el('p', { text: 'A plan earns a stated ' + Math.round(M.user_share * 100) + '% of expected value for users, split half pro-rata by capital against TVL and half as a flat per-wallet tier over the eligible wallets the TVL implies. Fees and a ' + Math.round(M.tbill_rate * 100) + '% T-bill hurdle on the locked capital come off; what is left per hour of effort decides farm, watch or skip. Every row\u2019s arithmetic is in its detail view.' }),
           el('h3', { text: 'All ' + A.scanned + ' protocols, accounted for' }),
           el('p', { text: A.ranked + ' ranked (' + A.watchlist + ' watchlist + ' + A.early + ' early finds below the $' + Math.round(DATA.floor_usd / 1e6) + 'M floor), ' + A.live + ' already trading and never ranked, ' + A.excluded_products + ' wrapped, staked, bridged or versioned products of tokens that trade. ' + A.ranked + ' + ' + A.live + ' + ' + A.excluded_products + ' = ' + A.scanned + '.' })
+        )
+      ),
+      el('div', { class: 'cols' },
+        el('div', null,
+          el('h3', { text: 'Held-out folds, one by one' }),
+          el('p', { text: 'Each fold was scored by models fitted on the other four, recenter shift and category rates included. The pooled scores above are these five folds together; the spread between them is part of the claim.' }),
+          el('table', null,
+            el('thead', null, el('tr', null,
+              el('th', { scope: 'col', text: 'Fold' }), el('th', { scope: 'col', text: 'Comps' }),
+              el('th', { scope: 'col', text: 'Value ratio' }), el('th', { scope: 'col', text: 'Log error' }),
+              el('th', { scope: 'col', text: 'Peers' }), el('th', { scope: 'col', text: 'Odds AUC' }),
+              el('th', { scope: 'col', text: 'Brier' })
+            )),
+            el('tbody', null, foldRows)
+          )
+        ),
+        el('div', null,
+          el('h3', { text: 'Odds calibration by decile' }),
+          el('p', { text: 'The ' + O.peers + ' held-out odds predictions sorted into ten equal bins: mean predicted odds against the share of those peers that actually record a token. Ranking well is not the same as pricing probability well; this is the second check.' }),
+          el('table', null,
+            el('thead', null, el('tr', null,
+              el('th', { scope: 'col', text: 'Decile' }), el('th', { scope: 'col', text: 'Peers' }),
+              el('th', { scope: 'col', text: 'Predicted' }), el('th', { scope: 'col', text: 'Observed' })
+            )),
+            el('tbody', null, decileRows)
+          )
         )
       ),
       el('p', { text: 'Honest limits: DefiLlama records no token is not proof a protocol has none. Odds fitted on who has issued cannot see a points program, a foundation or a decision; value fitted on live comps cannot see revenue the snapshot does not carry. The board is a claim with its error bars shown, not a price.' })
